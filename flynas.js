@@ -1,0 +1,148 @@
+const XLSX = require("xlsx");
+const { MongoClient, ObjectId } = require("mongodb");
+const moment = require("moment");
+const MAX_EXCEL_CELL_LENGTH = 32767;
+
+// MongoDB connection details
+const MONGO_URI = 'mongodb://reader:asFLkljdlna34!_L!@10.0.0.103:27017/flynasProdDB?authSource=flynasProdDB';
+const DB_NAME = 'flynasProdDB';
+const COLLECTION_NAME = "session-info";
+const OUTPUT_FILE = "chatlog_26-30april.xlsx";
+
+// Define date range for a month
+const START_DATE = moment("2025-04-26");
+const END_DATE = moment("2025-04-30");
+
+async function fetchAndGenerateExcel() {
+  const client = new MongoClient(MONGO_URI);
+  const results = [];
+
+  try {
+    await client.connect();
+    console.log("✅ Connected to MongoDB");
+
+    const db = client.db(DB_NAME);
+    const collection = db.collection(COLLECTION_NAME);
+
+    for (
+      let date = START_DATE.clone();
+      date.isSameOrBefore(END_DATE);
+      date.add(1, "days")
+    ) {
+      const startTimestamp = date.clone().startOf("day").unix();
+      const endTimestamp = date.clone().endOf("day").unix();
+
+      const startObjectId = ObjectId.createFromTime(startTimestamp);
+      const endObjectId = ObjectId.createFromTime(endTimestamp + 1); // +1 sec to include end-of-day
+
+      console.log(`📅 Processing ${date.format("YYYY-MM-DD")}`);
+
+      const cursor = collection.aggregate([
+        {
+          $match: {
+            _id: {
+              $gte: startObjectId,
+              $lt: endObjectId
+            },
+            firstInqueueTime: { $exists: true },
+            status: "answered"
+          }
+        },
+        {
+          $addFields: {
+            date: {
+              $dateToString: {
+                format: "%d/%m/%Y",
+                date: "$createdAt",
+                timezone: "+05:30"
+              }
+            }
+          }
+        },
+        {
+          $lookup: {
+            from: "chat_logs",
+            localField: "sessionId",
+            foreignField: "sessionId",
+            as: "logs"
+          }
+        },
+        {
+          $addFields: {
+            logs: {
+              $filter: {
+                input: "$logs",
+                as: "log",
+                cond: {
+                  $and: [
+                    { $gte: ["$$log.createdAt", "$firstAssignmentTime"] },
+                    { $in: ["$$log.sender", ["customer", "admin"]] }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          $project: {
+            date: 1,
+            sessionId: 1,
+            platformName: 1,
+            sessionFlowEvents: 1,
+            logs: 1,
+            firstAssignmentTime: 1
+          }
+        }
+      ]);
+
+      await cursor.forEach(e => {
+        let logs = e.logs || [];
+        let chatTranscript = '';
+        let agent = '';
+
+        logs.forEach(log => {
+          const createdAt = moment(log.createdAt).format('LTS');
+
+          if (log.sender !== 'chatbot') {
+            if (log.sender === 'customer' && log.message?.result?.messages?.[0]?.payload?.text) {
+              chatTranscript += `${createdAt} Customer: ${log.message.result.messages[0].payload.text}\n`;
+            } else if (log.sender === 'admin') {
+              if (!agent) {
+                agent = log?.message?.result?.bot_messages?.[0]?.senderInfo?.pseudoName ?? '';
+              }
+              if (log.message?.result?.bot_messages?.[0]?.payload?.text) {
+                chatTranscript += `${createdAt} Agent: ${log.message.result.bot_messages[0].payload.text}\n`;
+              }
+            }
+          }
+        });
+
+        results.push({
+          date: e.date,
+          sessionId: String(e.sessionId),
+          platform: e.platformName || 'Unknown',
+          "Session Flow Events": String(e.sessionFlowEvents) || 'N/A',
+          Agent: agent,
+          "Chat Transcript":
+            chatTranscript.length > MAX_EXCEL_CELL_LENGTH
+              ? chatTranscript.substring(0, MAX_EXCEL_CELL_LENGTH - 50) + '\n...[TRUNCATED]'
+              : chatTranscript
+        });
+      });
+    }
+
+    // Write all collected results to Excel
+    const worksheet = XLSX.utils.json_to_sheet(results);
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, worksheet, "AggregatedData");
+    XLSX.writeFile(workbook, OUTPUT_FILE);
+
+    console.log(`✅ Excel file generated: ${OUTPUT_FILE}`);
+  } catch (err) {
+    console.error("❌ Error:", err);
+  } finally {
+    await client.close();
+  }
+}
+
+fetchAndGenerateExcel();
